@@ -1,0 +1,211 @@
+CXL ECN (draft): Maximum Online FW Activation Time
+
+Affected document:  Compute Express Link Specification, Revision 4.0,
+                    Version 1.0
+Affected sections:  8.2.10.3.1  Get FW Info (Opcode 0200h), Table 8-244
+                    8.2.10.3.3  Activate FW (Opcode 0202h)
+Type of change:     Additive, optional for devices
+
+1. Summary
+
+Add an optional per-slot field to the Get FW Info output payload that
+reports the maximum time an online activation of the FW package in that
+slot takes, and a capability bit that says the fields are valid. Add
+the matching requirement to Activate FW.
+
+2. Problem statement
+
+A device may activate a new FW without a reset (Activate FW with
+Action = Online), and the command may be executed as a background
+command. Nothing in the specification tells the caller how long an
+online activation is expected to take:
+
+  - Get FW Info reports whether online activation is supported, for the
+    active FW and per slot, and nothing about its duration.
+
+  - When Activate FW completes in the foreground, the only bound is the
+    command timeout of the interface: the MMB command timeout for a
+    mailbox CCI (Section 8.2.9.4), or the 2-second CCI command timeout
+    for an MCTP-based CCI (Section 9.20.2).
+
+  - When Activate FW is executed as a background command, Percentage
+    Complete shows progress and gives no bound. An operation that has
+    stopped making progress cannot be told apart from one that is slow.
+
+Callers therefore pick an arbitrary time after which they give up on an
+online activation. A value that is too short reports a failure for an
+activation that then succeeds, and leaves the caller with a wrong idea
+of which FW is active. A value that is too long leaves an FW update
+tool waiting on a device that will never complete, with the only
+background command the CCI can execute taken.
+
+This applies to every caller of the command on any CCI that supports
+it, for example host software through the primary mailbox, and
+management software or an FM through an MCTP-based CCI. The time is a
+property of the FW held by the device, so the device is the one to
+report it.
+
+Other interfaces report a time bound for FW activation. NVM Express
+reports a Maximum Time for Firmware Activation (MTFA) in Identify
+Controller, a 16-bit value in units of 100 milliseconds where 0 means
+that the maximum time is undefined. It bounds the time for which the
+controller stops processing commands. This ECN borrows the width and
+the unit, and neither the use of 0 nor the meaning: whether a time is
+reported is indicated by a capability bit, and a CXL online activation
+does not stop request processing (Section 8.2.10.3.3), so what is
+bounded here is the completion of the Activate FW command.
+
+3. Proposed changes
+
+3.1 Section 8.2.10.3.1, Table 8-244 "Get FW Info Output Payload"
+
+Byte offset 02h, FW Activation Capabilities. Change:
+
+    Bits[7:6]: Reserved
+
+to:
+
+    Bit[6]: When set to 1, the Maximum Online FW Activation Time fields
+            at byte offsets 04h through 0Bh are valid. This bit shall
+            be set to 1 only if Bit[1] is set to 1. When cleared to 0,
+            those fields are reserved.
+    Bit[7]: Reserved
+
+Byte offsets 03h through 0Fh. Change:
+
+    Byte Offset  Length  Description
+    03h          0Dh     Reserved
+
+to:
+
+    Byte Offset  Length  Description
+
+    03h          1       Reserved
+
+    04h          2       Slot 1 Maximum Online FW Activation Time: The
+                         maximum time, in units of 100 milliseconds,
+                         that the device takes to complete an online
+                         activation of the FW package in Slot 1. See
+                         Section 8.2.10.3.3. Valid only if Bit[6] of
+                         FW Activation Capabilities is set to 1.
+                         This field shall be cleared to 0 if Bit[2] of
+                         FW Activation Capabilities is cleared to 0.
+                         Otherwise, this field shall be nonzero unless
+                         Slot 1 holds the active FW; the value reported
+                         for the slot that holds the active FW shall be
+                         ignored by software.
+                         The value applies to the FW packages stored
+                         and to the FW that is active when Get FW Info
+                         is executed. It may change after a Transfer FW
+                         command completes or after the active FW
+                         changes.
+
+    06h          2       Slot 2 Maximum Online FW Activation Time: As
+                         defined for Slot 1, with Bit[3] of FW
+                         Activation Capabilities.
+
+    08h          2       Slot 3 Maximum Online FW Activation Time: As
+                         defined for Slot 1, with Bit[4] of FW
+                         Activation Capabilities.
+
+    0Ah          2       Slot 4 Maximum Online FW Activation Time: As
+                         defined for Slot 1, with Bit[5] of FW
+                         Activation Capabilities.
+
+    0Ch          4       Reserved
+
+The payload length (50h) and every other field are unchanged.
+
+3.2 Section 8.2.10.3.3, Activate FW (Opcode 0202h)
+
+Add after the paragraph that begins "Online FW activation does not
+affect the data":
+
+    If the device reports a Maximum Online FW Activation Time for a
+    slot (see Table 8-244), an online activation of the FW package in
+    that slot shall complete within that time, whatever the return
+    code. The time includes any roll back to the previous FW on
+    activation failure, and is not extended by a Request Abort
+    Background Operation command received during the activation.
+
+    The time is measured from when the device receives the Activate FW
+    command until the command completes. If the command is executed as
+    a background command, it is measured until the background
+    operation is no longer in progress, as indicated by the Background
+    Operation bit being cleared to 0 in the Mailbox Status register
+    (see Table 8-209) or in the Background Operation Status output
+    payload (see Table 8-217).
+
+    If an online activation has not completed within the reported
+    time, software may consider the activation to have failed. On a
+    mailbox CCI, the caller may attempt to recover the device as
+    described for a timeout in Section 8.2.9.4. Software should not
+    assume which FW is active until it has executed Get FW Info again.
+
+    The Maximum Online FW Activation Time does not apply when
+    Action = On the next reset.
+
+The command's input payload, return codes and command effects are
+unchanged.
+
+4. Backward compatibility
+
+Devices. The change follows the command evolution rule of Section
+8.2.10: fields are defined in bytes that were Reserved. No payload
+length change and no version indication are needed. A device built to
+an earlier revision is expected to return 0 in Bit[6], which was
+Reserved: this is the 0 value that Section 8.2.10 lets software use to
+detect a component that does not support a new field, and it keeps the
+meaning it has now, no time is reported. Reporting the time is
+optional.
+
+Software. Software written to an earlier revision ignores reserved
+fields and is not affected. Software that knows about the fields uses
+them only when Bit[6] is set to 1, so the contents of the formerly
+reserved bytes are not interpreted when Bit[6] is cleared to 0.
+Without a reported time software behaves as it does today.
+
+No register, payload length, opcode or return code changes. The
+Command Effects Log is not affected: the effects of Get FW Info (none)
+and of Activate FW are unchanged.
+
+5. Software and compliance impact
+
+A caller that starts an online activation executes Get FW Info first,
+as it already does to find out whether the slot can be activated
+online, and uses the time reported for the slot as the limit for the
+activation. Without a reported time the caller keeps its own policy.
+
+Chapter 14 defines no test for the Firmware Update commands, so no
+existing compliance test is affected. A device that sets Bit[6] can be
+tested by starting an online activation of a slot and checking that it
+completes, as defined in Section 8.2.10.3.3, within the time reported
+for that slot.
+
+6. Considered and not proposed
+
+A single value instead of one per slot. The time depends on the FW
+package that is activated as well as on the active FW that performs
+the activation, and Activate FW takes the slot as an argument. The
+per-slot capability bits at byte offset 02h already follow that model.
+
+An estimate instead of a maximum. An estimate does not give software a
+point at which it may conclude that the device has failed to complete
+the activation, which is what is missing.
+
+A quiesce or service interruption time. Section 8.2.10.3.3 states that
+CXL requests are correctly processed during online FW activation, so
+there is no interruption for the caller to plan around.
+
+A separate command or a Feature. The value belongs with the per-slot
+activation capabilities that Get FW Info already returns, and the
+payload has the room for it.
+
+7. Open questions
+
+  - Unit and width. Two bytes in units of 100 milliseconds reach about
+    109 minutes. Is a coarser unit, or a longer field, needed?
+
+  - Requiring Bit[1] for Bit[6] means a device has to report per-slot
+    online activation capability in order to report a time. Is there a
+    device that would want to report a time with Bit[0] alone?
