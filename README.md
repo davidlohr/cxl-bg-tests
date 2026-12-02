@@ -38,7 +38,11 @@ QEMU needs the patches under `qemu/`:
 - `0005-hw-cxl-Add-Populate-Log-and-Get-Log-Capabilities.patch`: adds
   the Component State Dump Log, Get Log Capabilities (0402h) and
   Populate Log (0404h), a background command that can be aborted.
-  Only `poplog` needs it, and skips without it.
+  Only `poplog` and `poplogtool` need it, and skip without it.
+- `0006-hw-cxl-testing-aid-slow-Transfer-FW.patch`: a testing aid, not
+  for upstream. Adds `x-fw-transfer-ms` to `cxl-type3` so that a
+  Transfer FW outlasts the thirty seconds the kernel polls for it.
+  Only t5 needs it, and skips without it.
 
 ## Kernel
 
@@ -57,10 +61,11 @@ The suites are meant to run on a debug kernel (KASAN, lockdep, UBSAN).
 
 | Suite | Topology | Test groups |
 |-------|----------|-------------|
-| **t1** | One 1G device | `irq fw fwcancel sanitize user abort rawabort abortdeclined evictfail devbusy poison poplog backtoback cancelrace unbind stress` |
+| **t1** | One 1G device | `irq fw fwcancel sanitize user abort rawabort abortdeclined evictfail devbusy poison poplog poplogtool backtoback cancelrace unbind stress` |
 | **t2** | Two devices | `pair` |
 | **t3** | One device, booted with `pci=nomsi` | `noirq fw poplog` |
 | **t4** | Four devices behind two host bridges | `quadfw quadmatrix quadbarrage quadsanitize quadunbind quadroles` |
+| **t5** | One device whose Transfer FW takes forty seconds | `polltmo` |
 
 Every suite starts with a preflight: the mailbox registers can be read,
 the device reports no background operation at boot (it does without
@@ -125,6 +130,13 @@ Userspace background commands:
   for a fetch sequence it overtook. Then the same evictions as above:
   by another Populate Log, by and of a RAW Scan Media, by a firmware
   upload and by a sanitize, and by a command the device refuses.
+- `poplogtool`: Populate Log as a tool sees it, with uapi commands
+  only and no look at the registers or the kernel log. The kernel says
+  that it started and no more; Get Log says when it is over (Retry
+  Required, then Success) and its header what there is. A second
+  Populate Log taking over still ends in a dump, a firmware upload
+  taking over leaves a Data Length of zero, and asking again gets
+  `EBUSY` until the upload is done.
 
 Races and lifetime:
 
@@ -150,6 +162,12 @@ Other topologies:
   poller looks after one second and again eleven seconds later; in
   between the next background command ends the finished one, and a
   finished sanitize still reads `sanitize` until the poller's look.
+- `polltmo` (t5): the kernel gives up polling for a Transfer FW after
+  thirty seconds, with hardware still at it. The upload fails and the
+  kernel log says why. Nobody aborts the operation: userspace
+  background commands, the kernel's sanitize and another upload are
+  refused without reaching the device, other commands are served, and
+  it completes unaborted. Takes about forty-five seconds.
 
 ### Four devices (`guest/multi.py`, t4)
 
@@ -222,6 +240,7 @@ Environment variables consumed by `topo-lib.sh`:
 - Populate Log is only there for the Component State Dump Log, always
   succeeds, and leaves the log empty when aborted. The kernel reports
   that a userspace background command started and nothing else, so
-  `poplog` takes its outcome from the registers and from Get Log.
+  `poplog` takes its outcome from the registers and from Get Log,
+  and `poplogtool` from Get Log alone.
 - Activate FW in the background is not covered: the kernel does not
   wait for it.

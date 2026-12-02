@@ -20,7 +20,8 @@
 # Request Abort only below 85%.
 #
 # Groups outside the default list: pair and the quad* ones need more
-# than one device, noirq a boot without MSI, and staleuntracked is a
+# than one device, noirq a boot without MSI, polltmo a QEMU where
+# Transfer FW outlasts the kernel's poll, and staleuntracked is a
 # reproducer that is expected to fail.
 D=$(dirname "$(readlink -f "$0")")
 MBOX="python3 $D/cxlmbox.py"
@@ -1264,6 +1265,191 @@ fw_idle() {
 }
 
 # ---------------------------------------------------------------------
+# Populate Log as a tool sees it: uapi commands and nothing else, no
+# register and no kernel log. The kernel says that the command started
+# and no more, so the outcome is read the way 8.2.10.5.2.3 has host
+# software do it: Get Log with Offset = 0 until it is no longer Retry
+# Required, then the header of the log (Table 8-256).
+#
+# poplog_enabled: the kernel has Populate Log enabled by uapi id
+poplog_enabled() {
+	local n
+	n=$($MBOX query "$MEM" 2>/dev/null | field "cmd$ID_POPULATE_LOG")
+	[ -n "$n" ] && [ $((n & 1)) = 1 ]
+}
+# csdl_fetch <secs>: Get Log for the header until it is no longer
+# Retry Required. Leaves the last answer in R and the retries in N.
+csdl_fetch() {
+	local t0=$(now_ms)
+	N=0
+	while R=$(getlog $UUID_CSDL 0 0x24); [ "$(er "$R")" = 00x5 ]; do
+		N=$((N+1))
+		[ $(( $(now_ms) - t0 )) -gt $(($1 * 1000)) ] && return 1
+		sleep 0.2
+	done
+	[ "$(er "$R")" = 00x0 ]
+}
+# Data Length at 00h, Timestamp at 08h, Flags at 20h
+csdl_len()  { ledec "$(field out <<<"$R" | cut -c1-8)"; }
+csdl_ts()   { ledec "$(field out <<<"$R" | cut -c17-32)"; }
+csdl_auto() { echo $(( 0x$(field out <<<"$R" | cut -c65-66) & 1 )); }
+devts()     { ledec "$($MBOX cmd "$MEM" $ID_GET_TIMESTAMP "" --out 8 | field out)"; }
+
+g_poplogtool() {
+	local fw=/sys/class/firmware/$MEM blob=/tmp/cxl-bg-fw8.bin
+	local r caps ts0 ts1 t0 ms
+
+	r=$(logcaps $UUID_CSDL)
+	caps=$(field out <<<"$r")
+	if ! poplog_enabled || [ "$(er "$r")" != 00x0 ] ||
+	   [ $(( 0x${caps:0:2} & 2 )) = 0 ]; then
+		skip "Populate Log as a tool sees it" "Populate Log not enabled for the Component State Dump Log"
+		return
+	fi
+	settle
+
+	# --- left alone
+	ts0=$(devts)
+	t0=$(now_ms)
+	r=$(poplog $UUID_CSDL)
+	check "Populate Log: that it started is all the kernel says ($r)" \
+		test "$(er "$r")" = 00x1
+	check "Get Log says when it is over: Retry Required, then Success" \
+		csdl_fetch 15
+	ms=$(( $(now_ms) - t0 ))
+	check "... having been told to retry meanwhile ($N times, ${ms}ms)" \
+		test "$N" -ge 1
+	ts1=$(devts)
+	check "the header says what there is: Data Length $(csdl_len), not auto populated" \
+		test "$(csdl_len)" -gt 0 -a "$(csdl_auto)" = 0
+	check "... and that it is the dump asked for: Timestamp from since the command ($ts0 <= $(csdl_ts) <= $ts1)" \
+		test "$ts0" -le "$(csdl_ts)" -a "$(csdl_ts)" -le "$ts1"
+	r=$(getlog $UUID_CSDL 0x40 16)
+	check "the data is fetched from there ($(er "$r"))" test "$(er "$r")" = 00x0
+
+	# --- another tool's Populate Log takes over: QEMU takes four
+	# seconds for each, the second starts one second into the first
+	t0=$(now_ms)
+	r=$(poplog $UUID_CSDL)
+	check "Populate Log again ($r)" test "$(er "$r")" = 00x1
+	sleep 1
+	r=$(poplog $UUID_CSDL)
+	check "... and from somebody else before it is over ($r)" \
+		test "$(er "$r")" = 00x1
+	check "the first still gets its answer from Get Log" csdl_fetch 15
+	ms=$(( $(now_ms) - t0 ))
+	check "... a dump, Data Length $(csdl_len)" test "$(csdl_len)" -gt 0
+	check "... the second one's: later than its own would have been (${ms}ms)" \
+		test "$ms" -ge 4700
+
+	# --- the kernel takes over and nothing replaces the dump
+	if [ -d "$fw" ]; then
+		dd if=/dev/urandom of=$blob bs=128 count=30 status=none
+		r=$(poplog $UUID_CSDL)
+		check "Populate Log once more ($r)" test "$(er "$r")" = 00x1
+		sleep 0.5
+		fw_upload $blob
+		sleep 0.5
+		check "evicted by a firmware upload: Get Log no longer says to retry" \
+			csdl_fetch 5
+		check "... and the header says there is no dump: Data Length $(csdl_len)" \
+			test "$(csdl_len)" = 0
+		r=$(poplog $UUID_CSDL)
+		check "asking again while the kernel polls for Transfer FW: EBUSY ($r)" \
+			test "$(field errno <<<"$r")" = EBUSY
+		fw_idle 20
+		check "the upload completes (status=$(cat $fw/status) error='$(cat $fw/error 2>/dev/null)')" \
+			test "$(cat $fw/status)" = idle -a -z "$(cat $fw/error 2>/dev/null)"
+		r=$(poplog $UUID_CSDL)
+		check "asking again afterwards starts it ($r)" test "$(er "$r")" = 00x1
+		check "... and this time Get Log has a dump" csdl_fetch 15
+		check "... Data Length $(csdl_len)" test "$(csdl_len)" -gt 0
+		rm -f $blob
+	fi
+	settle
+}
+
+# ---------------------------------------------------------------------
+# A background command the kernel gives up polling for (topology t5,
+# QEMU with qemu/0006-*): Transfer FW takes forty seconds there and
+# the kernel polls for thirty. Hardware carries on, the driver no
+# longer tracks anything, and what cxl_try_to_cancel_background() has
+# for an operation that is not userspace's applies: nobody aborts it,
+# and background commands are refused until hardware is done.
+g_polltmo() {
+	local fw=/sys/class/firmware/$MEM blob=/tmp/cxl-bg-fw9.bin r t0 ms
+
+	if [ ! -d "$fw" ]; then
+		skip "poll timeout" "no $fw"
+		return
+	fi
+	dd if=/dev/urandom of=$blob bs=128 count=30 status=none
+	settle
+	mark
+	t0=$(now_ms)
+	fw_upload $blob
+	sleep 4
+	snap
+	if [ "$(sf sts_bg_op)$(sf bg_opcode)" != 10x201 ]; then
+		fw_idle 20
+		rm -f $blob
+		skip "poll timeout" "Transfer FW is not slow on $MEM (qemu/0006-*.patch, x-fw-transfer-ms?)"
+		return
+	fi
+	ok "Transfer FW outlasts QEMU's two seconds"
+	check "the upload ends" fw_idle 40
+	ms=$(( $(now_ms) - t0 ))
+	check "... when the kernel stops polling, at thirty seconds (${ms}ms)" \
+		test "$ms" -ge 29000 -a "$ms" -lt 34000
+	check "... with an error (error='$(cat $fw/error 2>/dev/null)')" \
+		test "$(cat $fw/error 2>/dev/null)" = transferring:read-write-error
+	check "... and the kernel log says why" \
+		test "$(since 'timeout waiting for background (30000 ms)')" = 1
+	snap
+	check "hardware is still at it ($L)" \
+		test "$(sf sts_bg_op)$(sf bg_opcode)" = 10x201
+
+	r=$(ident)
+	check "other commands are served (errno=$(field errno <<<"$r"))" \
+		test "$(field errno <<<"$r")" = 0
+	if [ "$HAVE_RAW" = 1 ]; then
+		r=$(scan $SCAN_SHORT)
+		check "a userspace background command is refused ($r)" \
+			test "$(field errno <<<"$r")" = EBUSY
+	fi
+	if poplog_enabled; then
+		r=$(poplog $UUID_CSDL)
+		check "... and so is one sent by uapi id ($r)" \
+			test "$(field errno <<<"$r")" = EBUSY
+	fi
+	if [ -e "$MEMDIR/security/sanitize" ]; then
+		if echo 1 > "$MEMDIR/security/sanitize" 2>/dev/null; then
+			nok "the kernel's sanitize is refused too"
+		else
+			ok "the kernel's sanitize is refused too"
+		fi
+	fi
+	fw_upload $blob
+	check "another upload is refused" fw_idle 5
+	check "none of them reached the device, and it was not asked to abort" \
+		test "$(since 'Sending command: 0x0201')/$(since 'Sending command: 0x4304')/$(since 'Sending command: 0x0404')/$(since 'Sending command: 0x4400')/$(since 'Sending command: 0x0005')" = 1/0/0/0/0
+	snap
+	check "hardware runs the Transfer FW all along ($L)" \
+		test "$(sf sts_bg_op)$(sf bg_opcode)" = 10x201
+	check "it completes" wait_idle 15
+	snap
+	check "... unaborted ($L)" \
+		test "$(sf sts_bg_op)$(sf bg_opcode)$(sf bg_pct)$(sf bg_rc)" = 00x2011000x0
+	if [ "$HAVE_RAW" = 1 ]; then
+		r=$(scan $SCAN_SHORT)
+		check "background commands are accepted once hardware is done ($r)" \
+			test "$(er "$r")" = 00x1
+		wait_idle 5
+	fi
+	rm -f $blob
+}
+
+# ---------------------------------------------------------------------
 # Several devices, several users on each: see multi.py.
 multi() {
 	local line
@@ -1283,7 +1469,7 @@ g_quadsanitize() { multi sanitize; }
 g_quadunbind()   { multi unbind; }
 g_quadroles()    { multi roles; }
 
-GROUPS_ALL="irq fw fwcancel sanitize user abort rawabort abortdeclined evictfail devbusy poison poplog backtoback cancelrace unbind stress"
+GROUPS_ALL="irq fw fwcancel sanitize user abort rawabort abortdeclined evictfail devbusy poison poplog poplogtool backtoback cancelrace unbind stress"
 setup
 g_preflight
 for g in ${*:-$GROUPS_ALL}; do

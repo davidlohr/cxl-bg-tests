@@ -12,11 +12,12 @@ OUT=${OUT:-$RUNDIR/results}
 mkdir -p "$OUT"
 
 declare -A TOPO=( [t1]=t1-single.sh [t2]=t2-pair.sh [t3]=t3-noirq.sh
-		  [t4]=t4-quad.sh )
+		  [t4]=t4-quad.sh [t5]=t5-slowfw.sh )
 # test groups each suite runs by default (empty: all single-device ones)
 declare -A SGROUPS=( [t1]="" [t2]="pair" [t3]="noirq fw poplog"
-		     [t4]="quadfw quadmatrix quadbarrage quadsanitize quadunbind quadroles" )
-ORDER="t1 t2 t3 t4"
+		     [t4]="quadfw quadmatrix quadbarrage quadsanitize quadunbind quadroles"
+		     [t5]="polltmo" )
+ORDER="t1 t2 t3 t4 t5"
 
 run_suite() {
 	local suite=$1 topo=$BG_TESTS_DIR/topos/${TOPO[$1]} rc=0 n
