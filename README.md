@@ -3,14 +3,14 @@
 Boots QEMU with a few CXL Type 3 topologies and runs an in-guest TAP
 driver against the kernel's handling of mailbox background commands
 (CXL 4.0 8.2.9.4): the commands the kernel polls for itself (Transfer
-FW), the ones it tracks asynchronously (Sanitize, Activate FW), the ones
+FW), the one it tracks asynchronously (Sanitize), the ones
 userspace may start and the kernel may abort (Request Abort Background
 Operation, 0005h), the completion interrupt and the poller that stands
 in for it, and all of it with several users on several devices at once.
 
 Kernel side is the CXL mailbox background command series for
-`drivers/cxl` (asynchronous Activate FW, lockless synchronous polling,
-userspace background commands, Populate Log).
+`drivers/cxl` (lockless synchronous polling, userspace background
+commands, Populate Log).
 Structure and style follow davidlohr/cxl-bi-tests and
 davidlohr/uio-tests.
 
@@ -24,7 +24,8 @@ QEMU needs the patches under `qemu/`:
 - `0002-hw-cxl-testing-aid-Activate-FW-in-the-background.patch`: a
   testing aid, not for upstream. Adds `x-fw-activate-ms` and
   `x-fw-activate-fail` to `cxl-type3` so that Activate FW runs in the
-  background and can fail. Only t5 needs it, and skips without it.
+  background and can fail. No suite uses it at present; `0005` applies
+  on top of it.
 - `0003-hw-cxl-Fix-CEL-command-effect-bit-positions.patch`: moves the
   CEL's Request Abort Background Operation Supported to bit 8 (CXL 4.0
   Table 8-254), where the kernel looks for it before it enables a
@@ -60,7 +61,6 @@ The suites are meant to run on a debug kernel (KASAN, lockdep, UBSAN).
 | **t2** | Two devices | `pair` |
 | **t3** | One device, booted with `pci=nomsi` | `noirq fw poplog` |
 | **t4** | Four devices behind two host bridges | `quadfw quadmatrix quadbarrage quadsanitize quadunbind quadroles` |
-| **t5** | Three devices that run Activate FW in the background (success, failure, slower than the kernel waits) | `actfw` |
 
 Every suite starts with a preflight: the mailbox registers can be read,
 the device reports no background operation at boot (it does without
@@ -150,11 +150,6 @@ Other topologies:
   poller looks after one second and again eleven seconds later; in
   between the next background command ends the finished one, and a
   finished sanitize still reads `sanitize` until the poller's look.
-- `actfw` (t5): Activate FW in the background. The upload waits for it
-  while other commands are served and a userspace background command
-  is refused. The first device activates, the second fails and the
-  upload and the kernel log say so. The first is then unbound while
-  another upload waits: the unbind does not wait for the activation.
 
 ### Four devices (`guest/multi.py`, t4)
 
@@ -182,9 +177,6 @@ another.
 
 ### Not run by default
 
-- `actfwtmo` (t5): the upload gives up on an activation that outlasts
-  it, hardware carries on, and the next upload starts its own. Takes
-  five and a half minutes.
 - `staleuntracked` (t1): a reproducer for a background-capable opcode
   the driver does not track (Media Operations, RAW only) sent while its
   tracking is stale. Expected to fail.
@@ -231,5 +223,5 @@ Environment variables consumed by `topo-lib.sh`:
   succeeds, and leaves the log empty when aborted. The kernel reports
   that a userspace background command started and nothing else, so
   `poplog` takes its outcome from the registers and from Get Log.
-- t5 expects a kernel that waits for a backgrounded Activate FW and
-  reports its result through the firmware upload.
+- Activate FW in the background is not covered: the kernel does not
+  wait for it.

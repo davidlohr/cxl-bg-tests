@@ -20,9 +20,8 @@
 # Request Abort only below 85%.
 #
 # Groups outside the default list: pair and the quad* ones need more
-# than one device, noirq a boot without MSI, actfw a QEMU that runs
-# Activate FW in the background, and staleuntracked is a reproducer
-# that is expected to fail.
+# than one device, noirq a boot without MSI, and staleuntracked is a
+# reproducer that is expected to fail.
 D=$(dirname "$(readlink -f "$0")")
 MBOX="python3 $D/cxlmbox.py"
 
@@ -1250,13 +1249,6 @@ g_staleuntracked() {
 	check "background commands accepted afterwards ($r)" test "$(er "$r")" = 00x1
 }
 
-# ---------------------------------------------------------------------
-# Activate FW in the background (topology t5, QEMU with qemu/0002-*):
-# the kernel does not wait for it with the mailbox, the firmware upload
-# does, and reports what the Background Command Status register says
-# once it is over. The first device by BDF activates, the second fails
-# with "Activation Failed, FW Rolled Back".
-#
 # fw_upload <blob>: start an upload on $MEM, return once it is written
 fw_upload() {
 	local fw=/sys/class/firmware/$MEM
@@ -1269,160 +1261,6 @@ fw_idle() {
 		[ $(( $(now_ms) - t0 )) -gt $(($1 * 1000)) ] && return 1
 		sleep 0.1
 	done
-}
-# wait_activating <secs>: until hardware runs Activate FW
-wait_activating() {
-	local n=$(($1 * 10))
-	while [ $n -gt 0 ]; do
-		[ "$(reg sts_bg_op)$(reg bg_opcode)" = 10x202 ] && return 0
-		sleep 0.1; n=$((n-1))
-	done
-	return 1
-}
-dev_since() { dmesg_since | grep -F -- "$BDF" | grep -cF -- "$1"; }
-
-g_actfw() {
-	local a=$MEM good bad m fw blob=/tmp/cxl-bg-fw5.bin r st t0 ms
-
-	set -- $(for m in $(ls /sys/bus/cxl/devices | grep '^mem[0-9]'); do
-		echo "$(basename "$(dirname "$(readlink -f /sys/bus/cxl/devices/$m)")") $m"
-	  done | sort | awk '{print $2}')
-	good=$1 bad=$2
-	if [ -z "$bad" ] || [ ! -d /sys/class/firmware/$good ]; then
-		skip "background Activate FW" "needs two memdevs with firmware upload"
-		return
-	fi
-	dd if=/dev/urandom of=$blob bs=128 count=30 status=none
-
-	# --- activation that succeeds
-	MEM=$good; MEMDIR=/sys/bus/cxl/devices/$MEM
-	BDF=$(basename "$(dirname "$(readlink -f "$MEMDIR")")")
-	fw=/sys/class/firmware/$MEM
-	settle
-	mark
-	fw_upload $blob
-	if ! wait_activating 15; then
-		skip "background Activate FW" "Activate FW did not go to the background (qemu/0002-*.patch?)"
-		fw_idle 20; MEM=$a; MEMDIR=/sys/bus/cxl/devices/$MEM
-		BDF=$(basename "$(dirname "$(readlink -f "$MEMDIR")")")
-		return
-	fi
-	ok "Activate FW runs in the background"
-	sleep 1.5
-	check "the upload waits for it (status=$(cat $fw/status))" \
-		test "$(cat $fw/status)" = programming
-	r=$(ident)
-	check "other commands are served meanwhile ($(field errno <<<"$r"), $(field ms <<<"$r")ms)" \
-		test "$(field errno <<<"$r")" = 0 -a "$(field ms <<<"$r")" -lt 500
-	if [ "$HAVE_RAW" = 1 ]; then
-		r=$(scan $SCAN_SHORT)
-		check "a userspace background command cannot evict it ($r)" \
-			test "$(field errno <<<"$r")" = EBUSY
-	fi
-	check "the upload ends" fw_idle 20
-	snap
-	check "... once hardware is done ($L)" \
-		test "$(sf sts_bg_op)$(sf bg_opcode)$(sf bg_pct)$(sf bg_rc)" = 00x2021000x0
-	check "... without an error (error='$(cat $fw/error)')" \
-		test -z "$(cat $fw/error)"
-	check "started and ended once" \
-		test "$(dev_since '(0x0202) started')/$(dev_since '(0x0202) ended')" = 1/1
-
-	# --- activation that fails
-	MEM=$bad; MEMDIR=/sys/bus/cxl/devices/$MEM
-	BDF=$(basename "$(dirname "$(readlink -f "$MEMDIR")")")
-	fw=/sys/class/firmware/$MEM
-	settle
-	mark
-	fw_upload $blob
-	check "second device: Activate FW runs in the background" wait_activating 15
-	check "the upload ends" fw_idle 20
-	snap
-	check "hardware says the activation failed ($L)" \
-		test "$(sf sts_bg_op)$(sf bg_opcode)$(sf bg_rc)" = 00x2020xc
-	check "... and so does the upload (error='$(cat $fw/error)')" \
-		test "$(cat $fw/error)" = programming:hw-error
-	check "... and the kernel log" \
-		test "$(since "$MEM: Error activating firmware")" = 1
-	MEM=$good
-	check "the first device is not told of it (error='$(cat /sys/class/firmware/$good/error)')" \
-		test -z "$(cat /sys/class/firmware/$good/error)"
-	MEM=$bad
-	fw_upload $blob
-	check "a new upload on the failed device starts its own activation" \
-		wait_activating 15
-	fw_idle 20
-
-	# --- the driver goes away while the upload waits
-	MEM=$good; MEMDIR=/sys/bus/cxl/devices/$MEM
-	PDEV=$(dirname "$(readlink -f "$MEMDIR")"); BDF=$(basename "$PDEV")
-	settle
-	mark
-	fw_upload $blob
-	if wait_activating 15; then
-		sleep 1
-		t0=$(now_ms)
-		echo "$BDF" > /sys/bus/pci/drivers/cxl_pci/unbind
-		ms=$(( $(now_ms) - t0 ))
-		check "unbind does not wait for the activation (${ms}ms)" \
-			test ! -e "$PDEV/driver" -a "$ms" -lt 3000
-		check "... nor try to abort a transfer that is over" \
-			test "$(since 'Error aborting FW transfer')" = 0
-		sleep 0.5
-		echo "$BDF" > /sys/bus/pci/drivers/cxl_pci/bind
-		if refind; then
-			ok "driver rebinds ($MEM)"
-			echo 1 > /sys/kernel/debug/cxl/mbox/raw_allow_all
-			check "hardware finishes the activation it was left with" wait_idle 10
-			r=$(ident)
-			check "commands served by the new instance (errno=$(field errno <<<"$r"))" \
-				test "$(field errno <<<"$r")" = 0
-		else
-			nok "driver rebinds"
-		fi
-	else
-		nok "third upload reaches the activation"
-	fi
-	rm -f $blob
-}
-
-# NOT RUN BY DEFAULT, it takes five and a half minutes: the third device
-# of t5 needs longer to activate than the upload waits (5 minutes).
-g_actfwtmo() {
-	local m slow fw blob=/tmp/cxl-bg-fw6.bin t0 ms r
-
-	set -- $(for m in $(ls /sys/bus/cxl/devices | grep '^mem[0-9]'); do
-		echo "$(basename "$(dirname "$(readlink -f /sys/bus/cxl/devices/$m)")") $m"
-	  done | sort | awk '{print $2}')
-	slow=$3
-	[ -n "$slow" ] || { skip "Activate FW timeout" "needs the third device of t5"; return; }
-	MEM=$slow; MEMDIR=/sys/bus/cxl/devices/$MEM
-	BDF=$(basename "$(dirname "$(readlink -f "$MEMDIR")")")
-	fw=/sys/class/firmware/$MEM
-	dd if=/dev/urandom of=$blob bs=128 count=30 status=none
-	settle
-	mark
-	fw_upload $blob
-	if ! wait_activating 15; then
-		skip "Activate FW timeout" "Activate FW did not go to the background"
-		return
-	fi
-	t0=$(now_ms)
-	check "the upload gives up" fw_idle 320
-	ms=$(( $(now_ms) - t0 ))
-	check "... after the timeout (${ms}ms)" test "$ms" -gt 295000
-	check "... saying so (error='$(cat $fw/error)')" \
-		test "$(cat $fw/error)" = programming:timeout
-	check "hardware is still at it ($(reg sts_bg_op)$(reg bg_opcode))" \
-		test "$(reg sts_bg_op)$(reg bg_opcode)" = 10x202
-	r=$(ident)
-	check "commands are served (errno=$(field errno <<<"$r"))" \
-		test "$(field errno <<<"$r")" = 0
-	check "the activation completes" wait_idle 40
-	sleep 13
-	fw_upload $blob
-	check "the next upload starts its own activation" wait_activating 15
-	rm -f $blob
 }
 
 # ---------------------------------------------------------------------
